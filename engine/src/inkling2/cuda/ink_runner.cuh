@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
@@ -849,7 +850,8 @@ struct InkCudaModel {
         bool ssd_experts = false,
         const std::vector<int>& all_gpus = {},
         const std::string& layer_split_spec = "",
-        int cpu_threads = 0) {
+        int cpu_threads = 0,
+        size_t full_ctx_reserve_bytes = 0) {
         // Fast zero-overhead path for single-GPU .strata v1.1!
         // The file's real kind decides, not the manifest's format string: a GGUF / safetensors file must never reach load() (the .strata reader).
         const bool is_strata_fmt = mf.is_native_strata();
@@ -1139,7 +1141,8 @@ struct InkCudaModel {
                     std::fprintf(stderr, " layers per stage\n");
                 }
             };
-            if (!layer_split_spec.empty() && layer_split_spec != "auto") {
+            const bool spread_req = (layer_split_spec == "spread" || layer_split_spec == "vram");
+            if (!layer_split_spec.empty() && layer_split_spec != "auto" && !spread_req) {
                 size_t ppos = 0;
                 while (ppos < layer_split_spec.size()) {
                     size_t comma = layer_split_spec.find(',', ppos);
@@ -1163,8 +1166,8 @@ struct InkCudaModel {
                     counts[n_stages - 1] = std::max(1, man.c.n_phys - acc);
                 }
                 clamp_peers();
-            } else {
-                // Automatic VRAM-weighted partition (ensuring peer stages s > 0 fit 100% in VRAM!)
+            } else if (spread_req) {
+                // Legacy VRAM-weighted spread (--layer-split spread)
                 counts.assign(n_stages, 0);
                 std::vector<double> usable(n_stages, 0.0);
                 double tot_u = 0.0;
@@ -1184,14 +1187,148 @@ struct InkCudaModel {
                     for (int s = n_stages - 1; s >= 1; --s) {
                         int want = std::max(1, (int)std::lround((double)man.c.n_phys * (usable[s] / tot_u)));
                         want = std::min(want, rem - s);
-                        // Clamp stage s > 0 to layers that fit 100% in stage_gpu[s] VRAM (leaving stage 0 to handle any hybrid overflow!)
-                        // (#7093: counts the packed trunk bytes of those layers and the --vram-experts-gb cap too, and keeps the
-                        // shortfall found by an earlier try as extra margin)
                         const int fit = fit_tail(s, rem, want);
                         counts[s] = fit;
                         rem -= fit;
                     }
                     counts[0] = rem;
+                }
+            } else {
+                // #7030: Visit-aware, speed-weighted, full-KV-aware automatic layer split.
+                // Minimizes (host_overflow_bytes, estimated_decode_cost) over all valid contiguous partitions,
+                // counting looped core layers num_passes times (3x) and penalizing cross-GPU hops inside the loop.
+                const int N = man.c.n_phys;
+                const int S = n_stages;
+                std::vector<int> layer_visits(N, 1);
+                for (int il = man.c.core_start; il < man.c.core_end && il < N; ++il) {
+                    layer_visits[il] = std::max(1, man.c.num_passes);
+                }
+                std::vector<int> sched;
+                sched.reserve(man.c.n_visits);
+                for (int il = 0; il < man.c.core_start && il < N; ++il) sched.push_back(il);
+                for (int p = 0; p < std::max(1, man.c.num_passes); ++p) {
+                    for (int il = man.c.core_start; il < man.c.core_end && il < N; ++il) sched.push_back(il);
+                }
+                for (int il = man.c.core_end; il < N; ++il) sched.push_back(il);
+
+                std::vector<double> stage_speed(S, 1.0);
+                double max_spd = 1.0;
+                for (int s = 0; s < S; ++s) {
+                    int mem_clk_khz = 0, bus_bits = 0;
+                    cudaDeviceGetAttribute(&mem_clk_khz, cudaDevAttrMemoryClockRate, stage_gpu[s]);
+                    cudaDeviceGetAttribute(&bus_bits, cudaDevAttrGlobalMemoryBusWidth, stage_gpu[s]);
+                    double bw = (mem_clk_khz > 0 && bus_bits > 0)
+                        ? (2.0 * (double)mem_clk_khz * 1e-6 * ((double)bus_bits / 8.0))
+                        : 300.0;
+                    double arch_mult = (stage_cc[s] >= 120) ? 1.15 : (stage_cc[s] >= 89 ? 1.05 : 1.0);
+                    stage_speed[s] = std::max(1.0, bw * arch_mult);
+                    if (stage_speed[s] > max_spd) max_spd = stage_speed[s];
+                }
+                for (int s = 0; s < S; ++s) stage_speed[s] /= max_spd;
+
+                const size_t wddm0 = wddm_safety_floor(gpu_vt[0]);
+                const size_t base_res0 = ((gpu_vt[0] >= (20ull << 30)) ? (1600ull << 20)
+                                        : (gpu_vt[0] <= (13ull << 30)) ? (960ull << 20) : (1280ull << 20))
+                                       + (wddm0 > (512ull << 20) ? (wddm0 - (512ull << 20)) : 0ull);
+                const size_t kv_res0 = std::max(extra_reserve_bytes, full_ctx_reserve_bytes);
+                const size_t need_res0 = std::max(base_res0, kv_res0 + wddm0);
+                const size_t stage0_bud = std::min(ls_user_cap, (gpu_vf[0] > need_res0) ? (gpu_vf[0] - need_res0) : 0);
+
+                std::vector<size_t> pref_exp(N + 1, 0), pref_trk(N + 1, 0);
+                for (int il = 0; il < N; ++il) {
+                    pref_exp[il + 1] = pref_exp[il] + layer_exp_b[il];
+                    pref_trk[il + 1] = pref_trk[il] + layer_trunk_b[il];
+                }
+                auto peer_fits_range = [&](int s, int l0, int l1) -> bool {
+                    if (l1 <= l0) return true;
+                    const size_t exp = pref_exp[l1] - pref_exp[l0];
+                    const size_t trk = pref_trk[l1] - pref_trk[l0];
+                    const size_t cost = exp + trk + (size_t)(l1 - l0) * (48ull << 20);
+                    return cost <= peer_room(s) && exp <= ls_user_cap;
+                };
+
+                std::vector<int> best_counts(S, 0);
+                best_counts[0] = N;
+                size_t best_ovf = (pref_exp[N] > stage0_bud) ? (pref_exp[N] - stage0_bud) : 0;
+                double best_cost = 1e30;
+                int best_hops = 0;
+                std::vector<int> best_visits(S, 0);
+
+                int bnd[kMaxStages + 1] = {};
+                bnd[0] = 0;
+                bnd[S] = N;
+
+                auto eval_partition = [&]() {
+                    int owner[64];
+                    int s_vis[kMaxStages] = {};
+                    int active_peers = 0;
+                    int peer_layers = 0;
+                    for (int s = 0; s < S; ++s) {
+                        for (int il = bnd[s]; il < bnd[s + 1]; ++il) {
+                            owner[il] = s;
+                            s_vis[s] += layer_visits[il];
+                        }
+                        if (s > 0 && bnd[s + 1] > bnd[s]) {
+                            ++active_peers;
+                            peer_layers += (bnd[s + 1] - bnd[s]);
+                        }
+                    }
+                    const size_t exp0 = pref_exp[bnd[1]];
+                    const size_t ovf = (exp0 > stage0_bud) ? (exp0 - stage0_bud) : 0;
+                    double cost = 0.0;
+                    for (int s = 0; s < S; ++s) {
+                        cost += (double)s_vis[s] / stage_speed[s];
+                    }
+                    int hops = 0;
+                    for (size_t i = 1; i < sched.size(); ++i) {
+                        const int sa = owner[sched[i - 1]];
+                        const int sb = owner[sched[i]];
+                        if (sa != sb) {
+                            ++hops;
+                            cost += stage_p2p[sa][sb] ? 0.15 : 0.60;
+                        }
+                    }
+                    // Tiny tie-breaker: prefer fewer active peers and keeping layers on earlier stages when equal
+                    cost += 1e-4 * active_peers + 1e-5 * peer_layers;
+                    if (ovf < best_ovf || (ovf == best_ovf && cost < best_cost)) {
+                        best_ovf = ovf;
+                        best_cost = cost;
+                        best_hops = hops;
+                        for (int s = 0; s < S; ++s) {
+                            best_counts[s] = bnd[s + 1] - bnd[s];
+                            best_visits[s] = s_vis[s];
+                        }
+                    }
+                };
+
+                std::function<void(int, int)> search_splits = [&](int s, int l0) {
+                    if (s == S - 1) {
+                        if (peer_fits_range(s, l0, N)) {
+                            bnd[s] = l0;
+                            eval_partition();
+                        }
+                        return;
+                    }
+                    const int min_end = (s == 0) ? 1 : l0;
+                    for (int l1 = min_end; l1 <= N; ++l1) {
+                        if (s > 0 && !peer_fits_range(s, l0, l1)) break;
+                        bnd[s + 1] = l1;
+                        search_splits(s + 1, l1);
+                    }
+                };
+                search_splits(0, 0);
+
+                counts = best_counts;
+                if (counts[0] == N) {
+                    std::fprintf(stderr, "[InkCUDA] layer split auto: whole model + KV fits on GPU%d (%.2f GiB experts <= %.2f GiB budget); using single card (--layer-split spread to force splitting)\n",
+                                 stage_gpu[0], (double)pref_exp[N] / 1073741824.0, (double)stage0_bud / 1073741824.0);
+                } else {
+                    std::fprintf(stderr, "[InkCUDA] layer split auto (#7030): counts");
+                    for (int s = 0; s < S; ++s) std::fprintf(stderr, "%s%d", s ? "," : " ", counts[s]);
+                    std::fprintf(stderr, " (visits");
+                    for (int s = 0; s < S; ++s) std::fprintf(stderr, "%s%d", s ? "+" : " ", best_visits[s]);
+                    std::fprintf(stderr, ", hops %d, stage0_bud %.2f GiB, ovf %.0f MiB)\n",
+                                 best_hops, (double)stage0_bud / 1073741824.0, (double)best_ovf / 1048576.0);
                 }
             }
             // Drop any empty peer stages if a secondary GPU had zero usable VRAM
