@@ -223,12 +223,21 @@ public:
         if (opts.vram_reserve_mib >= 0) {
             min_reserve_bytes = std::max(min_reserve_bytes, (size_t)opts.vram_reserve_mib << 20);
         }
+        // Full --max-context KV + workspace reserve for auto layer-split (#7030): avoids falling back to
+        // Host KV Offload when an extra card can hold the tail layers and keep full KV in VRAM.
+        const int full_glob = (kv_offload_mode == 1) ? 0 : std::max(256, opts.max_ctx);
+        const size_t full_kv_bytes = (size_t)40 * max_slots_ * swa_r * per_visit_pos
+                                   + (size_t)strata::ink::kInkVisits * max_slots_ * 3 * strata::ink::kInkSconvCh * 4
+                                   + (size_t)8 * max_slots_ * full_glob * per_visit_pos;
+        const size_t full_ws_pad = strata::core::ink_runner_ws_reserve_bytes(max_slots_, build_screen)
+                                 + dspark_pad + (128ull << 20);
+        const size_t full_ctx_reserve_bytes = std::max(min_reserve_bytes, full_kv_bytes + full_ws_pad);
 
         // Load .strata v1.1 / .gguf (Unsloth + ggml-org) / HF safetensors trunk + experts (Single-GPU, EP2, Layer-Split, or 4-tier GPU+RAM+SSD!)
         if (!model_.load_from_model_file(mf, gpu_id_, peer_gpu_id, (float)opts.ep_split, build_screen, err,
                                          min_reserve_bytes, gguf_detail::gguf_dequant_row_f32, gguf_detail::gguf_row_bytes,
                                          opts.vram_experts_gb, opts.ram_experts_gb, opts.ssd_experts,
-                                         all_gpus, opts.layer_split, opts.threads)) {
+                                         all_gpus, opts.layer_split, opts.threads, full_ctx_reserve_bytes)) {
             return false;
         }
 
